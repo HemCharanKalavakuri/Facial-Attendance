@@ -12,8 +12,15 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
+try:
+    from streamlit_webrtc import webrtc_streamer
+except ImportError:  # The browser feature becomes available after requirements install.
+    webrtc_streamer = None
+
 from src.attendance import get_daily_attendance
 from src.database import delete_student, get_students
+from src.registration import BrowserRegistrationProcessor
+from src.recognition import BrowserRecognitionProcessor
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -22,11 +29,16 @@ PROCESS_KEY = "webcam_process"
 DELETE_CONFIRMATION_KEY = "delete_confirmation_student_id"
 DELETE_SUCCESS_KEY = "delete_success_message"
 DELETE_WARNING_KEY = "delete_warning_message"
+BROWSER_REGISTRATION_KEY = "browser_registration_details"
+RECOGNITION_SHUTDOWN_KEY = "browser_recognition_shutdown"
+RECOGNITION_STATUS_KEY = "browser_recognition_status"
+RECOGNITION_GENERATION_KEY = "browser_recognition_generation"
 
 
 def _format_error(error: Exception) -> str:
     """Return a short, user-friendly error message."""
-    return str(error) or error.__class__.__name__
+    message = str(error).strip()
+    return message or error.__class__.__name__
 
 
 def _navigate_to_page(page: str) -> None:
@@ -186,33 +198,91 @@ def _dashboard_page() -> None:
             args=("Register Student",),
         )
     with action_col2:
-        if st.button("Start face recognition", width="stretch"):
-            try:
-                _launch_recognition()
-                st.success("Face recognition started in a separate process.")
-            except (OSError, RuntimeError) as error:
-                st.error(_format_error(error))
+        st.button(
+            "Start face recognition",
+            width="stretch",
+            on_click=_navigate_to_page,
+            args=("Recognition",),
+        )
 
 
 def _register_page() -> None:
-    """Render the webcam registration form."""
+    """Render browser-based registration while retaining the local workflow."""
     st.subheader("Register Student")
-    st.write("Enter the student's details, then start the separate webcam registration window.")
+    st.write("Enter the student's details, then start the browser webcam below.")
 
-    with st.form("registration_form"):
-        student_id = st.text_input("Student ID", max_chars=100)
-        name = st.text_input("Name", max_chars=150)
-        submitted = st.form_submit_button("Start webcam registration", type="primary")
+    registration_details = st.session_state.get(BROWSER_REGISTRATION_KEY)
+    if registration_details is None:
+        with st.form("registration_form"):
+            student_id = st.text_input("Student ID", max_chars=100)
+            name = st.text_input("Name", max_chars=150)
+            submitted = st.form_submit_button(
+                "Start browser registration",
+                type="primary",
+            )
 
-    if submitted:
-        if not student_id.strip() or not name.strip():
-            st.error("Student ID and name are required.")
-        else:
-            try:
-                _launch_registration(student_id.strip(), name.strip())
-                st.success("Webcam registration started in a separate process.")
-            except (OSError, RuntimeError) as error:
-                st.error(_format_error(error))
+        if submitted:
+            if not student_id.strip() or not name.strip():
+                st.error("Student ID and name are required.")
+                return
+            st.session_state[BROWSER_REGISTRATION_KEY] = {
+                "student_id": student_id.strip(),
+                "name": name.strip(),
+            }
+            st.rerun()
+        return
+
+    st.info(
+        f"Registering {registration_details['name']} "
+        f"({registration_details['student_id']}). Show exactly one face. "
+        "Five valid samples are required."
+    )
+
+    if webrtc_streamer is None:
+        st.error(
+            "Browser registration requires streamlit-webrtc. "
+            "Install the project requirements first."
+        )
+        return
+
+    try:
+        webrtc_context = webrtc_streamer(
+            key="browser-registration",
+            video_processor_factory=lambda: BrowserRegistrationProcessor(
+                registration_details["student_id"],
+                registration_details["name"],
+            ),
+            media_stream_constraints={"video": True, "audio": False},
+            async_processing=True,
+        )
+    except (FileNotFoundError, RuntimeError, ValueError) as error:
+        st.error(_format_error(error))
+        return
+
+    processor = webrtc_context.video_processor
+    if processor is not None:
+        status = processor.get_status()
+        st.progress(
+            status["samples"] / status["sample_count"],
+            text=(
+                f"Registration progress: {status['samples']}/"
+                f"{status['sample_count']} samples"
+            ),
+        )
+        if status["completed"]:
+            st.success("Student registered successfully.")
+        elif status["message"].startswith("Registration could not be completed:"):
+            st.error(status["message"])
+        elif status["cancelled"]:
+            st.warning(status["message"])
+        elif status["message"] and status["message"] != "Samples: 0/5":
+            st.caption(status["message"])
+
+    if st.button("Stop registration", type="secondary"):
+        if processor is not None:
+            processor.stop()
+        st.session_state.pop(BROWSER_REGISTRATION_KEY, None)
+        st.rerun()
 
 
 def _attendance_page() -> None:
@@ -238,6 +308,106 @@ def _attendance_page() -> None:
         mime="text/csv",
         disabled=attendance_df.empty,
     )
+
+
+def _recognition_page() -> None:
+    """Render browser-based face recognition and attendance."""
+    st.subheader("Face Recognition")
+    st.write(
+        "Start the browser webcam to recognize registered students and mark attendance. "
+        "A student must match for five consecutive frames before attendance is recorded."
+    )
+
+    if webrtc_streamer is None:
+        st.error(
+            "Browser recognition requires streamlit-webrtc. "
+            "Install the project requirements first."
+        )
+        return
+
+    if st.session_state.get(RECOGNITION_SHUTDOWN_KEY):
+        status = st.session_state.get(RECOGNITION_STATUS_KEY)
+        if status:
+            if status["timed_out"]:
+                st.success(status["message"])
+            elif status["error"]:
+                st.error(status["error"])
+            else:
+                st.info(status["message"])
+            if status["last_attendance_message"]:
+                st.success(status["last_attendance_message"])
+
+        if st.button("Start New Recognition Session", type="primary"):
+            st.session_state.pop(RECOGNITION_SHUTDOWN_KEY, None)
+            st.session_state.pop(RECOGNITION_STATUS_KEY, None)
+            st.session_state[RECOGNITION_GENERATION_KEY] = (
+                st.session_state.get(RECOGNITION_GENERATION_KEY, 0) + 1
+            )
+            st.rerun()
+        return
+
+    try:
+        webrtc_context = webrtc_streamer(
+            key=(
+                "browser-recognition-"
+                f"{st.session_state.get(RECOGNITION_GENERATION_KEY, 0)}"
+            ),
+            video_processor_factory=BrowserRecognitionProcessor,
+            media_stream_constraints={"video": True, "audio": False},
+            async_processing=True,
+        )
+    except (FileNotFoundError, RuntimeError, ValueError) as error:
+        st.error(_format_error(error))
+        return
+
+    processor = webrtc_context.video_processor
+
+    @st.fragment(run_every=0.25)
+    def _recognition_status_fragment() -> None:
+        """Refresh recognition status without touching widgets from recv()."""
+        current_processor = webrtc_context.video_processor
+        if current_processor is None:
+            st.caption("Waiting for the browser camera to start...")
+            return
+
+        status = current_processor.get_status()
+        if status["timed_out"]:
+            current_processor.stop()
+            st.session_state[RECOGNITION_STATUS_KEY] = current_processor.get_status()
+            st.session_state[RECOGNITION_SHUTDOWN_KEY] = True
+            st.rerun(scope="app")
+            return
+
+        if status["error"]:
+            st.error(status["error"])
+        elif status["last_attendance_message"]:
+            st.success(status["last_attendance_message"])
+
+        if status["remaining_seconds"] is not None:
+            st.caption(f"Time remaining: {status['remaining_seconds']:.1f}s")
+        if status["message"]:
+            st.caption(status["message"])
+
+        if status["consecutive_frames"]:
+            st.progress(
+                min(
+                    status["consecutive_frames"] / status["confirmation_frames"],
+                    1.0,
+                ),
+                text=(
+                    f"Confirmation progress: {status['consecutive_frames']}/"
+                    f"{status['confirmation_frames']} frames"
+                ),
+            )
+
+    _recognition_status_fragment()
+
+    if st.button("Stop Recognition", type="secondary"):
+        if processor is not None:
+            processor.stop()
+            st.session_state[RECOGNITION_STATUS_KEY] = processor.get_status()
+        st.session_state[RECOGNITION_SHUTDOWN_KEY] = True
+        st.rerun()
 
 
 def _students_page() -> None:
@@ -384,6 +554,7 @@ def main() -> None:
             [
                 "Dashboard",
                 "Register Student",
+                "Recognition",
                 "Attendance",
                 "Registered Students",
                 "Delete Student",
@@ -398,6 +569,8 @@ def main() -> None:
             _dashboard_page()
         elif page == "Register Student":
             _register_page()
+        elif page == "Recognition":
+            _recognition_page()
         elif page == "Attendance":
             _attendance_page()
         elif page == "Registered Students":
