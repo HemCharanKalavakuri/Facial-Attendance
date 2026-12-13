@@ -29,6 +29,11 @@ def _format_error(error: Exception) -> str:
     return str(error) or error.__class__.__name__
 
 
+def _navigate_to_page(page: str) -> None:
+    """Set the requested page before the navigation radio is instantiated."""
+    st.session_state["page"] = page
+
+
 def _get_process() -> subprocess.Popen[Any] | None:
     """Return the current webcam process, clearing it when no longer active."""
     process = st.session_state.get(PROCESS_KEY)
@@ -169,16 +174,19 @@ def _dashboard_page() -> None:
     if today_df.empty:
         st.info("No attendance has been recorded today.")
     else:
-        st.dataframe(today_df, use_container_width=True, hide_index=True)
+        st.dataframe(today_df, width="stretch", hide_index=True)
 
     st.subheader("Quick Actions")
     action_col1, action_col2 = st.columns(2)
     with action_col1:
-        if st.button("Register a student", use_container_width=True):
-            st.session_state["page"] = "Register Student"
-            st.rerun()
+        st.button(
+            "Register a student",
+            width="stretch",
+            on_click=_navigate_to_page,
+            args=("Register Student",),
+        )
     with action_col2:
-        if st.button("Start face recognition", use_container_width=True):
+        if st.button("Start face recognition", width="stretch"):
             try:
                 _launch_recognition()
                 st.success("Face recognition started in a separate process.")
@@ -221,7 +229,7 @@ def _attendance_page() -> None:
     if attendance_df.empty:
         st.info(f"No attendance records found for {selected_date.isoformat()}.")
     else:
-        st.dataframe(attendance_df, use_container_width=True, hide_index=True)
+        st.dataframe(attendance_df, width="stretch", hide_index=True)
 
     st.download_button(
         "Download selected day's CSV",
@@ -239,7 +247,7 @@ def _students_page() -> None:
     if students_df.empty:
         st.info("No students are registered yet.")
     else:
-        st.dataframe(students_df, use_container_width=True, hide_index=True)
+        st.dataframe(students_df, width="stretch", hide_index=True)
 
 
 def _delete_student_page() -> None:
@@ -269,7 +277,7 @@ def _delete_student_page() -> None:
         return
 
     students_df = _students_dataframe()
-    st.dataframe(students_df, use_container_width=True, hide_index=True)
+    st.dataframe(students_df, width="stretch", hide_index=True)
 
     student_by_id = {student["student_id"]: student for student in students}
     selected_id = st.selectbox(
