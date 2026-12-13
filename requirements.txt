@@ -3,3 +3,4 @@ opencv-contrib-python==5.1.0.95
 pandas==3.1.2
 Pillow==13.0.0
 streamlit==1.68.0
+streamlit-webrtc
