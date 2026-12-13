@@ -1,0 +1,404 @@
+"""Streamlit dashboard for the Intelligent Face Recognition Attendance System."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+import streamlit as st
+
+from src.attendance import get_daily_attendance
+from src.database import delete_student, get_students
+
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+STUDENT_IMAGES_DIR = PROJECT_ROOT / "data" / "student_images"
+PROCESS_KEY = "webcam_process"
+DELETE_CONFIRMATION_KEY = "delete_confirmation_student_id"
+DELETE_SUCCESS_KEY = "delete_success_message"
+DELETE_WARNING_KEY = "delete_warning_message"
+
+
+def _format_error(error: Exception) -> str:
+    """Return a short, user-friendly error message."""
+    return str(error) or error.__class__.__name__
+
+
+def _get_process() -> subprocess.Popen[Any] | None:
+    """Return the current webcam process, clearing it when no longer active."""
+    process = st.session_state.get(PROCESS_KEY)
+    if process is None:
+        return None
+    if process.poll() is not None:
+        st.session_state["last_process_code"] = process.returncode
+        st.session_state.pop(PROCESS_KEY, None)
+        return None
+    return process
+
+
+def _start_webcam_process(command: list[str]) -> None:
+    """Start a webcam workflow without blocking Streamlit."""
+    if _get_process() is not None:
+        raise RuntimeError("Another webcam operation is already running.")
+
+    creation_flags = 0
+    if os.name == "nt":
+        creation_flags = subprocess.CREATE_NEW_PROCESS_GROUP
+
+    process = subprocess.Popen(
+        command,
+        cwd=PROJECT_ROOT,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=creation_flags,
+    )
+    st.session_state[PROCESS_KEY] = process
+    st.session_state["last_process_code"] = None
+
+
+def _stop_webcam_process() -> None:
+    """Ask the active webcam process to stop and release its camera."""
+    process = _get_process()
+    if process is None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=3)
+    st.session_state.pop(PROCESS_KEY, None)
+    st.session_state["last_process_code"] = process.returncode
+
+
+def _students_dataframe() -> pd.DataFrame:
+    """Load registered students without exposing their face embeddings."""
+    students = get_students()
+    return pd.DataFrame(
+        [
+            {
+                "Student ID": student["student_id"],
+                "Name": student["name"],
+                "Registered At": student.get("registered_at") or "",
+            }
+            for student in students
+        ],
+        columns=["Student ID", "Name", "Registered At"],
+    )
+
+
+def _attendance_dataframe(selected_date: date) -> pd.DataFrame:
+    """Load attendance for one date as a display-ready DataFrame."""
+    records = get_daily_attendance(selected_date)
+    return pd.DataFrame(
+        [
+            {
+                "Student ID": record["student_id"],
+                "Date": record["attendance_date"],
+                "Time": record["attendance_time"],
+                "Status": record["status"],
+            }
+            for record in records
+        ],
+        columns=["Student ID", "Date", "Time", "Status"],
+    )
+
+
+def _delete_student_images(student_id: str) -> int:
+    """Delete only image files clearly belonging to one student ID."""
+    if not STUDENT_IMAGES_DIR.is_dir():
+        return 0
+
+    image_extensions = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+    deleted_count = 0
+
+    for image_path in STUDENT_IMAGES_DIR.iterdir():
+        if not image_path.is_file() or image_path.suffix.lower() not in image_extensions:
+            continue
+
+        file_stem = image_path.stem
+        belongs_to_student = file_stem == student_id or file_stem.startswith(
+            (f"{student_id}_", f"{student_id}-")
+        )
+
+        if belongs_to_student:
+            image_path.unlink()
+            deleted_count += 1
+
+    return deleted_count
+
+
+def _show_process_status() -> None:
+    """Display the state of the separate webcam process."""
+    process = _get_process()
+    if process is not None:
+        st.info("A webcam operation is running in a separate process. Close its OpenCV window when finished.")
+        if st.button("Stop webcam operation", type="secondary"):
+            _stop_webcam_process()
+            st.rerun()
+        return
+
+    last_code = st.session_state.get("last_process_code")
+    if last_code is not None:
+        if last_code == 0:
+            st.success("The webcam operation completed successfully.")
+        else:
+            st.warning(f"The webcam operation ended with exit code {last_code}.")
+
+
+def _dashboard_page() -> None:
+    """Render the dashboard overview."""
+    students_df = _students_dataframe()
+    today_df = _attendance_dataframe(date.today())
+    present_count = int(
+        today_df.loc[today_df["Status"] == "PRESENT", "Student ID"].nunique()
+    )
+
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Registered Students", len(students_df))
+    col2.metric("Present Today", present_count)
+    col3.metric("Attendance Records Today", len(today_df))
+
+    st.subheader("Today's Attendance")
+    if today_df.empty:
+        st.info("No attendance has been recorded today.")
+    else:
+        st.dataframe(today_df, use_container_width=True, hide_index=True)
+
+    st.subheader("Quick Actions")
+    action_col1, action_col2 = st.columns(2)
+    with action_col1:
+        if st.button("Register a student", use_container_width=True):
+            st.session_state["page"] = "Register Student"
+            st.rerun()
+    with action_col2:
+        if st.button("Start face recognition", use_container_width=True):
+            try:
+                _launch_recognition()
+                st.success("Face recognition started in a separate process.")
+            except (OSError, RuntimeError) as error:
+                st.error(_format_error(error))
+
+
+def _register_page() -> None:
+    """Render the webcam registration form."""
+    st.subheader("Register Student")
+    st.write("Enter the student's details, then start the separate webcam registration window.")
+
+    with st.form("registration_form"):
+        student_id = st.text_input("Student ID", max_chars=100)
+        name = st.text_input("Name", max_chars=150)
+        submitted = st.form_submit_button("Start webcam registration", type="primary")
+
+    if submitted:
+        if not student_id.strip() or not name.strip():
+            st.error("Student ID and name are required.")
+        else:
+            try:
+                _launch_registration(student_id.strip(), name.strip())
+                st.success("Webcam registration started in a separate process.")
+            except (OSError, RuntimeError) as error:
+                st.error(_format_error(error))
+
+
+def _attendance_page() -> None:
+    """Render date-filtered attendance and CSV download."""
+    st.subheader("Attendance Records")
+    selected_date = st.date_input("Select attendance date", value=date.today())
+
+    try:
+        attendance_df = _attendance_dataframe(selected_date)
+    except ValueError as error:
+        st.error(_format_error(error))
+        return
+
+    if attendance_df.empty:
+        st.info(f"No attendance records found for {selected_date.isoformat()}.")
+    else:
+        st.dataframe(attendance_df, use_container_width=True, hide_index=True)
+
+    st.download_button(
+        "Download selected day's CSV",
+        data=attendance_df.to_csv(index=False).encode("utf-8"),
+        file_name=f"attendance_{selected_date.isoformat()}.csv",
+        mime="text/csv",
+        disabled=attendance_df.empty,
+    )
+
+
+def _students_page() -> None:
+    """Render the registered student table."""
+    st.subheader("Registered Students")
+    students_df = _students_dataframe()
+    if students_df.empty:
+        st.info("No students are registered yet.")
+    else:
+        st.dataframe(students_df, use_container_width=True, hide_index=True)
+
+
+def _delete_student_page() -> None:
+    """Render the protected student deletion workflow."""
+    st.subheader("Delete Student")
+
+    success_message = st.session_state.pop(DELETE_SUCCESS_KEY, None)
+    warning_message = st.session_state.pop(DELETE_WARNING_KEY, None)
+    if success_message:
+        st.success(success_message)
+    if warning_message:
+        st.warning(warning_message)
+
+    st.warning(
+        "Deleting a student is permanent. Historical attendance records will be preserved."
+    )
+
+    if _get_process() is not None:
+        st.error(
+            "Student deletion is disabled while webcam registration or recognition is running."
+        )
+        return
+
+    students = get_students()
+    if not students:
+        st.info("No registered students are available to delete.")
+        return
+
+    students_df = _students_dataframe()
+    st.dataframe(students_df, use_container_width=True, hide_index=True)
+
+    student_by_id = {student["student_id"]: student for student in students}
+    selected_id = st.selectbox(
+        "Select Student ID",
+        options=list(student_by_id),
+        format_func=lambda value: f"{value} - {student_by_id[value]['name']}",
+    )
+    selected_student = student_by_id[selected_id]
+
+    st.write(f"Selected Student ID: **{selected_student['student_id']}**")
+    st.write(f"Selected Name: **{selected_student['name']}**")
+
+    if st.button("Delete Student", type="primary"):
+        st.session_state[DELETE_CONFIRMATION_KEY] = selected_id
+        st.rerun()
+
+    pending_id = st.session_state.get(DELETE_CONFIRMATION_KEY)
+    if pending_id is None:
+        return
+
+    pending_student = student_by_id.get(pending_id)
+    if pending_student is None:
+        st.session_state.pop(DELETE_CONFIRMATION_KEY, None)
+        return
+
+    st.error(
+        f"Confirm permanent deletion of {pending_student['name']} "
+        f"({pending_student['student_id']})?"
+    )
+    confirm_col, cancel_col = st.columns(2)
+
+    with confirm_col:
+        if st.button("Confirm Permanent Deletion", type="primary"):
+            if _get_process() is not None:
+                st.error("Stop the active webcam operation before deleting a student.")
+            else:
+                try:
+                    deleted = delete_student(pending_id)
+                    if not deleted:
+                        raise ValueError("The selected student no longer exists.")
+
+                    try:
+                        deleted_images = _delete_student_images(pending_id)
+                        image_warning = None
+                    except OSError as error:
+                        deleted_images = 0
+                        image_warning = (
+                            "The student was removed from SQLite, but some face images "
+                            f"could not be removed: {_format_error(error)}"
+                        )
+
+                    st.session_state.pop(DELETE_CONFIRMATION_KEY, None)
+                    image_message = (
+                        f" Removed {deleted_images} registered face image(s)."
+                        if deleted_images
+                        else " No registered face images were found."
+                    )
+                    if image_warning:
+                        image_message = " Face image cleanup needs attention."
+                    st.session_state[DELETE_SUCCESS_KEY] = (
+                        f"Student {pending_student['name']} ({pending_id}) was deleted."
+                        + image_message
+                    )
+                    if image_warning:
+                        st.session_state[DELETE_WARNING_KEY] = image_warning
+                    st.rerun()
+                except (OSError, ValueError) as error:
+                    st.error(f"Could not delete the student: {_format_error(error)}")
+
+    with cancel_col:
+        if st.button("Cancel Deletion"):
+            st.session_state.pop(DELETE_CONFIRMATION_KEY, None)
+            st.rerun()
+
+
+def _launch_registration(student_id: str, name: str) -> None:
+    """Start registration through its existing module entry point."""
+    _start_webcam_process(
+        [sys.executable, "-m", "src.registration", student_id, name]
+    )
+
+
+def _launch_recognition() -> None:
+    """Start recognition through its existing module entry point."""
+    _start_webcam_process([sys.executable, "-m", "src.recognition"])
+
+
+def main() -> None:
+    """Render the Streamlit application."""
+    st.set_page_config(
+        page_title="Intelligent Face Recognition Attendance System",
+        page_icon=":mortar_board:",
+        layout="wide",
+        initial_sidebar_state="expanded",
+    )
+
+    st.title("Intelligent Face Recognition Attendance System")
+    st.caption("Manage student registration, facial recognition, and attendance records.")
+
+    with st.sidebar:
+        st.header("Navigation")
+        page = st.radio(
+            "Go to",
+            [
+                "Dashboard",
+                "Register Student",
+                "Attendance",
+                "Registered Students",
+                "Delete Student",
+            ],
+            key="page",
+        )
+        st.divider()
+        _show_process_status()
+
+    try:
+        if page == "Dashboard":
+            _dashboard_page()
+        elif page == "Register Student":
+            _register_page()
+        elif page == "Attendance":
+            _attendance_page()
+        elif page == "Registered Students":
+            _students_page()
+        else:
+            _delete_student_page()
+    except Exception as error:
+        st.error(f"Could not load this section: {_format_error(error)}")
+
+
+if __name__ == "__main__":
+    main()
