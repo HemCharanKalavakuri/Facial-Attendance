@@ -1,5 +1,5 @@
 numpy==2.5.5
-opencv-contrib-python==5.1.0.95
+opencv-contrib-python-headless==5.1.0.95
 pandas==3.1.2
 Pillow==13.0.0
 streamlit==1.68.0
